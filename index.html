@@ -244,47 +244,67 @@
   };
 
   $("imageFile").onchange = async ev => {
-    const file = ev.target.files && ev.target.files[0];
-    if (!file) return;
-    if (!window.ZXing || !ZXing.BrowserMultiFormatReader) {
-      setStatus("scanStatus","Image decoder did not load. Check network/CDN access.","bad");
-      ev.target.value = "";
-      return;
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  if (!window.ZXing || !ZXing.BrowserMultiFormatReader) {
+    setStatus("scanStatus", "Image decoder did not load. Check network/CDN access.", "bad");
+    ev.target.value = "";
+    return;
+  }
+
+  let imageUrl = null;
+  try {
+    setStatus("scanStatus", "Reading image and searching for a QR code...");
+    const image = new Image();
+    imageUrl = URL.createObjectURL(file);
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("The selected image could not be opened."));
+      image.src = imageUrl;
+    });
+
+    // Build a clean, opaque canvas at a few scales and try each.
+    const scales = [1, 0.5, 2];
+    const hints = new Map();
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
+    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+    // Do NOT set CHARACTER_SET on decode — let ZXing detect it.
+    fileScanner = new ZXing.BrowserMultiFormatReader(hints);
+
+    let decoded = "";
+    let lastErr = null;
+    for (const scale of scales) {
+      const w = Math.max(1, Math.round(image.naturalWidth * scale));
+      const h = Math.max(1, Math.round(image.naturalHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext("2d", { alpha: false });
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(image, 0, 0, w, h);
+      try {
+        const result = await fileScanner.decodeFromCanvas(canvas);
+        decoded = result && typeof result.getText === "function" ? result.getText() : String(result || "");
+        if (decoded) break;
+      } catch (e) {
+        lastErr = e;
+      }
     }
 
-    let imageUrl = null;
-    try {
-      setStatus("scanStatus","Reading image and searching for a QR code...");
-      const image = new Image();
-      image.decoding = "sync";
-      imageUrl = URL.createObjectURL(file);
-      await new Promise((resolve, reject) => {
-        image.onload = resolve;
-        image.onerror = () => reject(new Error("The selected image could not be opened."));
-        image.src = imageUrl;
-      });
-
-      const hints = new Map();
-      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
-      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-      hints.set(ZXing.DecodeHintType.CHARACTER_SET, "UTF-8");
-      fileScanner = new ZXing.BrowserMultiFormatReader(hints, 500);
-      const result = await fileScanner.decodeFromImageElement(image);
-      const decoded = result && typeof result.getText === "function" ? result.getText() : String(result || "");
-      if (!decoded) throw new Error("The image contains no readable QR payload.");
-      setScanResult(decoded);
-      setStatus("scanStatus","Image decoded with the dedicated ZXing image decoder.","good");
-    } catch (e) {
-      setScanResult("");
-      const detail = e && e.message ? e.message : "No QR code was detected.";
-      setStatus("scanStatus","Image scan failed: " + detail + " Try a sharp, high-contrast QR with a clear four-module margin and a smaller logo.","bad");
-    } finally {
-      if (fileScanner && typeof fileScanner.reset === "function") fileScanner.reset();
-      fileScanner = null;
-      if (imageUrl) URL.revokeObjectURL(imageUrl);
-      ev.target.value = "";
-    }
-  };
+    if (!decoded) throw lastErr || new Error("The image contains no readable QR payload.");
+    setScanResult(decoded);
+    setStatus("scanStatus", "Image decoded with the dedicated ZXing image decoder.", "good");
+  } catch (e) {
+    setScanResult("");
+    const detail = e && e.message ? e.message : "No QR code was detected.";
+    setStatus("scanStatus", "Image scan failed: " + detail + " Try a sharp, high-contrast QR with a clear four-module margin and a smaller logo.", "bad");
+  } finally {
+    if (fileScanner && typeof fileScanner.reset === "function") fileScanner.reset();
+    fileScanner = null;
+    if (imageUrl) URL.revokeObjectURL(imageUrl);
+    ev.target.value = "";
+  }
+};
 })();
 </script>
 </body>
