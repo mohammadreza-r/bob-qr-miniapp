@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#101522">
+  <title>BOB QR Scanner — Compatibility Prototype</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qr-code-styling@1.9.2/lib/qr-code-styling.js"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root{color-scheme:dark;--bg:#101522;--panel:#192235;--line:#2b3850;--text:#eef3ff;--muted:#a9b5ca;--accent:#43b5ff;--good:#45d49a;--bad:#ff7777}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,-apple-system,Segoe UI,sans-serif}
+    main{max-width:620px;margin:auto;padding:20px 16px 40px}
+    h1{font-size:23px;margin:4px 0}p{color:var(--muted);line-height:1.45}
+    .tabs{display:flex;gap:8px;margin:20px 0}.tabs button{flex:1}
+    .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin:12px 0}
+    label{display:block;color:var(--muted);font-size:13px;margin:12px 0 6px}
+    input,textarea,select,button{font:inherit;border-radius:10px}
+    input,textarea,select{width:100%;padding:11px;background:#0e1728;color:var(--text);border:1px solid var(--line)}
+    textarea{min-height:90px;resize:vertical}
+    button{border:0;padding:11px 14px;background:var(--accent);color:#07111d;font-weight:650;cursor:pointer}
+    button.secondary{background:#293951;color:var(--text);border:1px solid var(--line)}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    .row{display:flex;gap:10px;align-items:center}.row>*{flex:1;min-width:0}
+    .hidden{display:none!important}.preview{display:flex;justify-content:center;align-items:center;background:#fff;border-radius:12px;padding:12px;min-height:180px;overflow:hidden}
+    #qrPreview canvas,#qrPreview svg{max-width:100%;height:auto!important}
+    #reader{width:100%;overflow:hidden;border-radius:12px}
+    .status{font-size:13px;color:var(--muted);margin-top:10px;overflow-wrap:anywhere}
+    .status.good{color:var(--good)}.status.bad{color:var(--bad)}
+    .note{font-size:12px;color:var(--muted)}.pill{display:inline-block;padding:4px 8px;border:1px solid var(--line);border-radius:99px;color:var(--muted);font-size:12px}
+    .result{white-space:pre-wrap;overflow-wrap:anywhere;background:#0e1728;border:1px solid var(--line);padding:12px;border-radius:10px}
+  </style>
+</head>
+<body>
+<main>
+  <span class="pill">Phase 2 · Prototype A–E</span>
+  <h1>BOB QR Scanner</h1>
+  <p>Local QR generation and camera scanning proof of concept.</p>
+
+  <div class="tabs">
+    <button id="tabGenerate">Generate</button>
+    <button id="tabScan" class="secondary">Scan</button>
+  </div>
+
+  <section id="generatePanel" class="panel">
+    <h2>QR Generator</h2>
+    <label for="content">Content</label>
+    <textarea id="content" placeholder="Enter text, URL, Wi-Fi payload, contact data...">https://example.com</textarea>
+    <div class="row">
+      <div><label for="size">Image size</label><select id="size"><option>256</option><option selected>512</option><option>1024</option></select></div>
+      <div><label for="ecc">Error correction</label><select id="ecc"><option value="L">L</option><option value="M" selected>M</option><option value="Q">Q</option><option value="H">H</option></select></div>
+    </div>
+    <div class="row">
+      <div><label for="dark">Foreground</label><input id="dark" type="color" value="#111111"></div>
+      <div><label for="light">Background</label><input id="light" type="color" value="#ffffff"></div>
+    </div>
+    <label for="logo">Center logo (optional)</label><input id="logo" type="file" accept="image/png,image/jpeg,image/webp">
+    <p class="note">For reliable scanning, use a high-contrast logo and error correction H when adding a logo. Large logos can still make a QR unreadable.</p>
+    <button id="makeQr">Generate QR</button>
+    <div id="qrPreview" class="preview" style="margin-top:14px"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="downloadQr" class="secondary" disabled>Download PNG</button>
+      <button id="sendQr" disabled>Send to bot</button>
+    </div>
+    <div id="genStatus" class="status">Waiting for input.</div>
+  </section>
+
+  <section id="scanPanel" class="panel hidden">
+    <h2>Camera Scanner</h2>
+    <p>Allow camera access when prompted. Camera access requires HTTPS and a supported Telegram client/browser.</p>
+    <div id="reader"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="startScan">Start camera</button>
+      <button id="stopScan" class="secondary" disabled>Stop camera</button>
+    </div>
+    <label for="imageFile">Or scan an image file</label>
+    <input id="imageFile" type="file" accept="image/*">
+    <div id="scanResult" class="result hidden"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="sendScan" disabled>Send result to bot</button>
+      <button id="copyScan" class="secondary" disabled>Copy result</button>
+    </div>
+    <div id="scanStatus" class="status">Camera not started.</div>
+  </section>
+
+  <section class="panel">
+    <strong>Telegram connection</strong>
+    <p id="telegramStatus" class="status">Checking Telegram Web App environment...</p>
+    <p class="note">The Send buttons use Telegram.WebApp.sendData and therefore require this Mini App to be launched using a Telegram reply-keyboard Web App button.</p>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const tg = window.Telegram && window.Telegram.WebApp;
+  let qr = null, qrBlob = null, scanText = "", scanner = null, cameraRunning = false;
+
+  if (tg) {
+    tg.ready();
+    tg.expand();
+    $("telegramStatus").textContent = "Telegram Web App detected. Version: " + (tg.version || "unknown");
+    try {
+      if (tg.themeParams && tg.themeParams.bg_color) document.documentElement.style.setProperty("--bg", tg.themeParams.bg_color);
+    } catch (_) {}
+  } else {
+    $("telegramStatus").textContent = "Opened outside Telegram. Generation and scanning can still be tested; sending to the bot is unavailable.";
+  }
+
+  function showTab(which) {
+    $("generatePanel").classList.toggle("hidden", which !== "generate");
+    $("scanPanel").classList.toggle("hidden", which !== "scan");
+    $("tabGenerate").classList.toggle("secondary", which !== "generate");
+    $("tabScan").classList.toggle("secondary", which !== "scan");
+  }
+  $("tabGenerate").onclick = () => showTab("generate");
+  $("tabScan").onclick = () => showTab("scan");
+
+  function setStatus(id, text, kind) {
+    const el = $(id); el.textContent = text; el.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function sendToBot(payload) {
+    if (!tg || typeof tg.sendData !== "function") {
+      setStatus("telegramStatus", "sendData is unavailable. Open this page from a Telegram reply-keyboard Web App button.", "bad");
+      return;
+    }
+    const data = JSON.stringify(payload);
+    if (new TextEncoder().encode(data).length > 4096) {
+      setStatus("telegramStatus", "Payload exceeds Telegram's 4096-byte sendData limit.", "bad");
+      return;
+    }
+    tg.sendData(data);
+  }
+
+  $("makeQr").onclick = async () => {
+    const text = $("content").value.trim();
+    if (!text) return setStatus("genStatus", "Enter content first.", "bad");
+    if (typeof QRCodeStyling === "undefined") return setStatus("genStatus", "QR generation library did not load. Check network/CDN access.", "bad");
+    try {
+      setStatus("genStatus", "Generating locally...");
+      const size = Number($("size").value);
+      const logoFile = $("logo").files[0];
+      const logo = logoFile ? await new Promise((resolve, reject) => {
+        const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(logoFile);
+      }) : undefined;
+      qr = new QRCodeStyling({
+        width:size,height:size,type:"canvas",data:text,
+        image:logo,
+        qrOptions:{errorCorrectionLevel:$("ecc").value},
+        dotsOptions:{color:$("dark").value,type:"square"},
+        backgroundOptions:{color:$("light").value},
+        imageOptions:{crossOrigin:"anonymous",margin:5,imageSize:0.22,hideBackgroundDots:true},
+        cornersSquareOptions:{color:$("dark").value,type:"square"},
+        cornersDotOptions:{color:$("dark").value,type:"square"}
+      });
+      $("qrPreview").replaceChildren();
+      qr.append($("qrPreview"));
+      qrBlob = await qr.getRawData("png");
+      $("downloadQr").disabled = false;
+      $("sendQr").disabled = false;
+      setStatus("genStatus", "QR generated in the browser. No QR-generation API was called.", "good");
+    } catch (e) {
+      setStatus("genStatus", "Generation failed: " + (e && e.message ? e.message : "unknown error"), "bad");
+    }
+  };
+
+  $("downloadQr").onclick = async () => {
+    if (!qr) return;
+    const blob = await qr.getRawData("png");
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = url; a.download = "bob-qr.png"; a.click();
+    URL.revokeObjectURL(url);
+  };
+  $("sendQr").onclick = () => sendToBot({v:1,type:"generated_qr",content:$("content").value.trim(),size:Number($("size").value),ecc:$("ecc").value,foreground:$("dark").value,background:$("light").value});
+
+  function setScanResult(text) {
+    scanText = String(text || "");
+    $("scanResult").textContent = scanText;
+    $("scanResult").classList.toggle("hidden", !scanText);
+    $("sendScan").disabled = !scanText;
+    $("copyScan").disabled = !scanText;
+    setStatus("scanStatus", scanText ? "QR decoded successfully." : "No QR result.", scanText ? "good" : "");
+  }
+  $("copyScan").onclick = async () => {
+    try { await navigator.clipboard.writeText(scanText); setStatus("scanStatus","Copied to clipboard.","good"); }
+    catch (_) { setStatus("scanStatus","Clipboard access unavailable in this context.","bad"); }
+  };
+  $("sendScan").onclick = () => sendToBot({v:1,type:"scanned_qr",result:scanText});
+
+  $("startScan").onclick = async () => {
+    if (typeof Html5Qrcode === "undefined") return setStatus("scanStatus","Scanner library did not load. Check network/CDN access.","bad");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return setStatus("scanStatus","Camera API is unavailable. Use HTTPS and a supported browser/client.","bad");
+    try {
+      scanner = scanner || new Html5Qrcode("reader");
+      await scanner.start({facingMode:"environment"},{fps:10,qrbox:{width:240,height:240}}, decoded => {
+        setScanResult(decoded);
+        if (cameraRunning) scanner.stop().then(() => { cameraRunning=false; $("startScan").disabled=false; $("stopScan").disabled=true; }).catch(()=>{});
+      }, () => {});
+      cameraRunning = true; $("startScan").disabled=true; $("stopScan").disabled=false;
+      setStatus("scanStatus","Camera running. Point it at a QR code.","good");
+    } catch (e) {
+      setStatus("scanStatus","Could not start camera: " + (e && e.message ? e.message : "permission or device error"),"bad");
+    }
+  };
+  $("stopScan").onclick = async () => {
+    if (scanner && cameraRunning) {
+      try { await scanner.stop(); } catch (_) {}
+      cameraRunning=false; $("startScan").disabled=false; $("stopScan").disabled=true;
+      setStatus("scanStatus","Camera stopped.");
+    }
+  };
+  $("imageFile").onchange = async ev => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    if (typeof Html5Qrcode === "undefined") return setStatus("scanStatus","Scanner library did not load.","bad");
+    try {
+      scanner = scanner || new Html5Qrcode("reader");
+      const decoded = await scanner.scanFile(file, true);
+      setScanResult(decoded);
+    } catch (e) {
+      setScanResult("");
+      setStatus("scanStatus","Could not decode this image. Try a sharper, well-lit QR image.","bad");
+    }
+  };
+})();
+</script>
+</body>
+</html>
