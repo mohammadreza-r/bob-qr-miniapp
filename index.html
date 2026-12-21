@@ -26,7 +26,6 @@
     .hidden{display:none!important}.preview{display:flex;justify-content:center;align-items:center;background:#fff;border-radius:12px;padding:12px;min-height:180px;overflow:hidden}
     #qrPreview canvas,#qrPreview svg{max-width:100%;height:auto!important}
     #reader{width:100%;overflow:hidden;border-radius:12px}
-    #fileReader{position:fixed;left:-10000px;top:-10000px;width:320px;height:320px;overflow:hidden;opacity:0;pointer-events:none}
     .status{font-size:13px;color:var(--muted);margin-top:10px;overflow-wrap:anywhere}
     .status.good{color:var(--good)}.status.bad{color:var(--bad)}
     .note{font-size:12px;color:var(--muted)}.pill{display:inline-block;padding:4px 8px;border:1px solid var(--line);border-radius:99px;color:var(--muted);font-size:12px}
@@ -37,7 +36,7 @@
 <main>
   <span class="pill">Phase 2 · Prototype A–E</span>
   <h1>BOB QR Scanner</h1>
-  <p>Local QR generation and camera scanning proof of concept.</p>
+  <p>Local QR generation, camera scanning, and dedicated image-file decoding proof of concept.</p>
 
   <div class="tabs">
     <button id="tabGenerate">Generate</button>
@@ -71,7 +70,6 @@
     <h2>Camera Scanner</h2>
     <p>Allow camera access when prompted. Camera access requires HTTPS and a supported Telegram client/browser.</p>
     <div id="reader"></div>
-    <div id="fileReader" aria-hidden="true"></div>
     <div class="row" style="margin-top:12px">
       <button id="startScan">Start camera</button>
       <button id="stopScan" class="secondary" disabled>Stop camera</button>
@@ -248,21 +246,42 @@
   $("imageFile").onchange = async ev => {
     const file = ev.target.files && ev.target.files[0];
     if (!file) return;
-    if (typeof Html5Qrcode === "undefined") return setStatus("scanStatus","Scanner library did not load.","bad");
+    if (!window.ZXing || !ZXing.BrowserMultiFormatReader) {
+      setStatus("scanStatus","Image decoder did not load. Check network/CDN access.","bad");
+      ev.target.value = "";
+      return;
+    }
+
+    let imageUrl = null;
     try {
-      // scanFile() has its own hidden element and scanner state.
-      if (!fileScanner) fileScanner = new Html5Qrcode("fileReader");
-      const decoded = await fileScanner.scanFile(file, false);
+      setStatus("scanStatus","Reading image and searching for a QR code...");
+      const image = new Image();
+      image.decoding = "sync";
+      imageUrl = URL.createObjectURL(file);
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error("The selected image could not be opened."));
+        image.src = imageUrl;
+      });
+
+      const hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      hints.set(ZXing.DecodeHintType.CHARACTER_SET, "UTF-8");
+      fileScanner = new ZXing.BrowserMultiFormatReader(hints, 500);
+      const result = await fileScanner.decodeFromImageElement(image);
+      const decoded = result && typeof result.getText === "function" ? result.getText() : String(result || "");
+      if (!decoded) throw new Error("The image contains no readable QR payload.");
       setScanResult(decoded);
-      setStatus("scanStatus","Image decoded. Camera scanner remains independent.","good");
+      setStatus("scanStatus","Image decoded with the dedicated ZXing image decoder.","good");
     } catch (e) {
       setScanResult("");
-      setStatus("scanStatus","No readable QR was found. Check focus, contrast, all four corners, quiet zone, and logo size; try the original PNG without a logo.","bad");
+      const detail = e && e.message ? e.message : "No QR code was detected.";
+      setStatus("scanStatus","Image scan failed: " + detail + " Try a sharp, high-contrast QR with a clear four-module margin and a smaller logo.","bad");
     } finally {
-      if (fileScanner) {
-        try { await fileScanner.clear(); } catch (_) {}
-        fileScanner = null;
-      }
+      if (fileScanner && typeof fileScanner.reset === "function") fileScanner.reset();
+      fileScanner = null;
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
       ev.target.value = "";
     }
   };
