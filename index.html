@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#101522">
   <title>BOB QR Scanner — Compatibility Prototype</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/qr-code-styling@1.9.2/lib/qr-code-styling.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
   <style>
     :root{color-scheme:dark;--bg:#101522;--panel:#192235;--line:#2b3850;--text:#eef3ff;--muted:#a9b5ca;--accent:#43b5ff;--good:#45d49a;--bad:#ff7777}
@@ -58,7 +58,7 @@
     <label for="logo">Center logo (optional)</label><input id="logo" type="file" accept="image/png,image/jpeg,image/webp">
     <p class="note">For reliable scanning, use a high-contrast logo and error correction H when adding a logo. Large logos can still make a QR unreadable.</p>
     <button id="makeQr">Generate QR</button>
-    <div id="qrPreview" class="preview" style="margin-top:14px"></div>
+    <div id="qrPreview" class="preview" style="margin-top:14px"><canvas id="qrCanvas"></canvas></div>
     <div class="row" style="margin-top:12px">
       <button id="downloadQr" class="secondary" disabled>Download PNG</button>
       <button id="sendQr" disabled>Send to bot</button>
@@ -70,6 +70,7 @@
     <h2>Camera Scanner</h2>
     <p>Allow camera access when prompted. Camera access requires HTTPS and a supported Telegram client/browser.</p>
     <div id="reader"></div>
+    <div id="fileReader" class="hidden" aria-hidden="true"></div>
     <div class="row" style="margin-top:12px">
       <button id="startScan">Start camera</button>
       <button id="stopScan" class="secondary" disabled>Stop camera</button>
@@ -94,7 +95,7 @@
 (() => {
   const $ = id => document.getElementById(id);
   const tg = window.Telegram && window.Telegram.WebApp;
-  let qr = null, qrBlob = null, scanText = "", scanner = null, cameraRunning = false;
+  let qrBlob = null, scanText = "", cameraScanner = null, fileScanner = null, cameraRunning = false;
 
   if (tg) {
     tg.ready();
@@ -134,43 +135,63 @@
   }
 
   $("makeQr").onclick = async () => {
-    const text = $("content").value.trim();
-    if (!text) return setStatus("genStatus", "Enter content first.", "bad");
-    if (typeof QRCodeStyling === "undefined") return setStatus("genStatus", "QR generation library did not load. Check network/CDN access.", "bad");
+    const text = $("content").value;
+    if (!text.trim()) return setStatus("genStatus", "Enter content first.", "bad");
+    if (typeof QRCode === "undefined") return setStatus("genStatus", "QR encoder did not load. Check network/CDN access.", "bad");
     try {
-      setStatus("genStatus", "Generating locally...");
+      setStatus("genStatus", "Generating UTF-8 QR locally...");
       const size = Number($("size").value);
+      const canvas = $("qrCanvas");
+      canvas.width = size;
+      canvas.height = size;
+
+      // The qrcode library encodes JavaScript strings as UTF-8 byte data.
+      // Use byte mode explicitly so Persian and other Unicode text are not
+      // treated as legacy single-byte text by the encoder.
+      const qrOptions = {
+        errorCorrectionLevel: $("ecc").value,
+        type: "image/png",
+        width: size,
+        margin: 2,
+        color: { dark: $("dark").value, light: $("light").value }
+      };
+      await QRCode.toCanvas(canvas, [{ data: text, mode: "byte" }], qrOptions);
+
       const logoFile = $("logo").files[0];
-      const logo = logoFile ? await new Promise((resolve, reject) => {
-        const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(logoFile);
-      }) : undefined;
-      qr = new QRCodeStyling({
-        width:size,height:size,type:"canvas",data:text,
-        image:logo,
-        qrOptions:{errorCorrectionLevel:$("ecc").value},
-        dotsOptions:{color:$("dark").value,type:"square"},
-        backgroundOptions:{color:$("light").value},
-        imageOptions:{crossOrigin:"anonymous",margin:5,imageSize:0.22,hideBackgroundDots:true},
-        cornersSquareOptions:{color:$("dark").value,type:"square"},
-        cornersDotOptions:{color:$("dark").value,type:"square"}
-      });
-      $("qrPreview").replaceChildren();
-      qr.append($("qrPreview"));
-      qrBlob = await qr.getRawData("png");
+      if (logoFile) {
+        const logoUrl = URL.createObjectURL(logoFile);
+        try {
+          const logo = new Image();
+          await new Promise((resolve, reject) => {
+            logo.onload = resolve; logo.onerror = reject; logo.src = logoUrl;
+          });
+          const ctx = canvas.getContext("2d");
+          const logoSize = Math.round(size * 0.18);
+          const x = Math.round((size - logoSize) / 2);
+          const y = Math.round((size - logoSize) / 2);
+          const pad = Math.round(size * 0.025);
+          ctx.fillStyle = $("light").value;
+          ctx.fillRect(x - pad, y - pad, logoSize + pad * 2, logoSize + pad * 2);
+          ctx.drawImage(logo, x, y, logoSize, logoSize);
+        } finally {
+          URL.revokeObjectURL(logoUrl);
+        }
+      }
+
+      qrBlob = await new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("PNG export failed")), "image/png"));
       $("downloadQr").disabled = false;
       $("sendQr").disabled = false;
-      setStatus("genStatus", "QR generated in the browser. No QR-generation API was called.", "good");
+      setStatus("genStatus", "QR generated locally using UTF-8 byte encoding. Test the result with multiple scanner apps.", "good");
     } catch (e) {
       setStatus("genStatus", "Generation failed: " + (e && e.message ? e.message : "unknown error"), "bad");
     }
   };
 
   $("downloadQr").onclick = async () => {
-    if (!qr) return;
-    const blob = await qr.getRawData("png");
-    const url = URL.createObjectURL(blob);
+    if (!qrBlob) return;
+    const url = URL.createObjectURL(qrBlob);
     const a = document.createElement("a"); a.href = url; a.download = "bob-qr.png"; a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   $("sendQr").onclick = () => sendToBot({v:1,type:"generated_qr",content:$("content").value.trim(),size:Number($("size").value),ecc:$("ecc").value,foreground:$("dark").value,background:$("light").value});
 
@@ -192,10 +213,14 @@
     if (typeof Html5Qrcode === "undefined") return setStatus("scanStatus","Scanner library did not load. Check network/CDN access.","bad");
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return setStatus("scanStatus","Camera API is unavailable. Use HTTPS and a supported browser/client.","bad");
     try {
-      scanner = scanner || new Html5Qrcode("reader");
-      await scanner.start({facingMode:"environment"},{fps:10,qrbox:{width:240,height:240}}, decoded => {
+      // Keep camera and uploaded-image decoding in separate instances/containers.
+      if (!cameraScanner) cameraScanner = new Html5Qrcode("reader");
+      if (cameraRunning) return;
+      await cameraScanner.start({facingMode:"environment"},{fps:10,qrbox:{width:240,height:240}}, decoded => {
         setScanResult(decoded);
-        if (cameraRunning) scanner.stop().then(() => { cameraRunning=false; $("startScan").disabled=false; $("stopScan").disabled=true; }).catch(()=>{});
+        if (cameraRunning) cameraScanner.stop().then(() => {
+          cameraRunning=false; $("startScan").disabled=false; $("stopScan").disabled=true;
+        }).catch(()=>{});
       }, () => {});
       cameraRunning = true; $("startScan").disabled=true; $("stopScan").disabled=false;
       setStatus("scanStatus","Camera running. Point it at a QR code.","good");
@@ -203,24 +228,34 @@
       setStatus("scanStatus","Could not start camera: " + (e && e.message ? e.message : "permission or device error"),"bad");
     }
   };
+
   $("stopScan").onclick = async () => {
-    if (scanner && cameraRunning) {
-      try { await scanner.stop(); } catch (_) {}
+    if (cameraScanner && cameraRunning) {
+      try { await cameraScanner.stop(); } catch (_) {}
       cameraRunning=false; $("startScan").disabled=false; $("stopScan").disabled=true;
       setStatus("scanStatus","Camera stopped.");
     }
   };
+
   $("imageFile").onchange = async ev => {
     const file = ev.target.files && ev.target.files[0];
     if (!file) return;
     if (typeof Html5Qrcode === "undefined") return setStatus("scanStatus","Scanner library did not load.","bad");
     try {
-      scanner = scanner || new Html5Qrcode("reader");
-      const decoded = await scanner.scanFile(file, true);
+      // scanFile() has its own hidden element and scanner state.
+      if (!fileScanner) fileScanner = new Html5Qrcode("fileReader");
+      const decoded = await fileScanner.scanFile(file, false);
       setScanResult(decoded);
+      setStatus("scanStatus","Image decoded. Camera scanner remains independent.","good");
     } catch (e) {
       setScanResult("");
       setStatus("scanStatus","Could not decode this image. Try a sharper, well-lit QR image.","bad");
+    } finally {
+      if (fileScanner) {
+        try { await fileScanner.clear(); } catch (_) {}
+        fileScanner = null;
+      }
+      ev.target.value = "";
     }
   };
 })();
