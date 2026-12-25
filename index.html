@@ -7,7 +7,7 @@
   <title>BOB QR Scanner — Compatibility Prototype</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"></script>
-  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/iife/reader/index.js"></script>
   <style>
     :root{color-scheme:dark;--bg:#101522;--panel:#192235;--line:#2b3850;--text:#eef3ff;--muted:#a9b5ca;--accent:#43b5ff;--good:#45d49a;--bad:#ff7777}
     *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,-apple-system,Segoe UI,sans-serif}
@@ -94,7 +94,7 @@
 (() => {
   const $ = id => document.getElementById(id);
   const tg = window.Telegram && window.Telegram.WebApp;
-  let qrBlob = null, scanText = "", cameraScanner = null, fileScanner = null, cameraRunning = false;
+  let qrBlob = null, scanText = "", stream = null, session = 0;
 
   if (tg) {
     tg.ready();
@@ -215,190 +215,90 @@
   };
   $("sendScan").onclick = () => sendToBot({v:1,type:"scanned_qr",result:scanText});
 
+  // Full colour pixels first; then single R, G, B channels, which separate
+  // pairs such as orange/white that look too similar in greyscale.
+  async function decodePixels(img, channels) {
+    const opts = { formats: ["QRCode"], tryHarder: true, tryInvert: true, maxNumberOfSymbols: 1 };
+    let found = await ZXingWASM.readBarcodes(img, opts);
+    for (let c = 0; !found.length && channels && c < 3; c++) {
+      const gray = new ImageData(new Uint8ClampedArray(img.data), img.width, img.height), d = gray.data;
+      for (let i = 0; i < d.length; i += 4) d[i] = d[i+1] = d[i+2] = d[i+c];
+      found = await ZXingWASM.readBarcodes(gray, opts);
+    }
+    return found.length ? found[0].text : "";
+  }
+
+  // Draws an image or video frame on white (for transparent PNGs), with a margin.
+  function grab(source, w, h, maxSide) {
+    const k = Math.min(1, maxSide / Math.max(w, h)), pad = 32;
+    const c = document.createElement("canvas");
+    c.width = Math.round(w * k) + pad * 2; c.height = Math.round(h * k) + pad * 2;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(source, pad, pad, c.width - pad * 2, c.height - pad * 2);
+    return ctx.getImageData(0, 0, c.width, c.height);
+  }
+
+  function stopCamera() {
+    session++;
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null;
+    $("reader").replaceChildren();
+    $("startScan").disabled = false; $("stopScan").disabled = true;
+  }
+
   $("startScan").onclick = async () => {
-    if (typeof Html5Qrcode === "undefined") return setStatus("scanStatus","Scanner library did not load. Check network/CDN access.","bad");
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return setStatus("scanStatus","Camera API is unavailable. Use HTTPS and a supported browser/client.","bad");
+    if (!window.ZXingWASM) return setStatus("scanStatus","Scanner library did not load.","bad");
+    if (!navigator.mediaDevices?.getUserMedia) return setStatus("scanStatus","Camera API is unavailable. Use HTTPS and a supported client.","bad");
+    stopCamera();
+    const mine = session;
+    $("startScan").disabled = true; $("stopScan").disabled = false;
     try {
-      // Keep camera and uploaded-image decoding in separate instances/containers.
-      if (!cameraScanner) cameraScanner = new Html5Qrcode("reader");
-      if (cameraRunning) return;
-      await cameraScanner.start({facingMode:"environment"},{fps:10,qrbox:{width:240,height:240}}, decoded => {
-        setScanResult(decoded);
-        if (cameraRunning) cameraScanner.stop().then(() => {
-          cameraRunning=false; $("startScan").disabled=false; $("stopScan").disabled=true;
-        }).catch(()=>{});
-      }, () => {});
-      cameraRunning = true; $("startScan").disabled=true; $("stopScan").disabled=false;
+      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 } } });
+      if (mine !== session) return s.getTracks().forEach(t => t.stop());
+      stream = s;
+      const video = document.createElement("video");
+      video.muted = true; video.playsInline = true; video.style.width = "100%";
+      video.srcObject = s; $("reader").append(video);
+      await video.play();
       setStatus("scanStatus","Camera running. Point it at a QR code.","good");
+      for (let n = 0; mine === session; n++) {
+        if (video.videoWidth) {
+          const text = await decodePixels(grab(video, video.videoWidth, video.videoHeight, 1280), n % 5 === 4);
+          if (text && mine === session) { stopCamera(); return setScanResult(text); }
+        }
+        await new Promise(r => setTimeout(r, 120));
+      }
     } catch (e) {
-      setStatus("scanStatus","Could not start camera: " + (e && e.message ? e.message : "permission or device error"),"bad");
+      if (mine !== session) return;
+      stopCamera();
+      setStatus("scanStatus","Camera scan failed: " + (e?.message || "permission or device error"),"bad");
     }
   };
 
-  $("stopScan").onclick = async () => {
-    if (cameraScanner && cameraRunning) {
-      try { await cameraScanner.stop(); } catch (_) {}
-      cameraRunning=false; $("startScan").disabled=false; $("stopScan").disabled=true;
-      setStatus("scanStatus","Camera stopped.");
-    }
-  };
+  $("stopScan").onclick = () => { stopCamera(); setStatus("scanStatus","Camera stopped."); };
 
   $("imageFile").onchange = async ev => {
-    const file = ev.target.files && ev.target.files[0];
+    const file = ev.target.files?.[0];
     if (!file) return;
-
-    let imageUrl = null;
-    let fallbackReader = null;
-
+    stopCamera(); setScanResult("");
+    setStatus("scanStatus","Scanning uploaded image...");
+    const url = URL.createObjectURL(file);
     try {
-      // html5-qrcode documents camera scanning and scanFile as mutually exclusive.
-      // Stop and dispose of the camera instance before using its file-scan mode.
-      if (cameraScanner && cameraRunning) {
-        try { await cameraScanner.stop(); } catch (_) {}
-      }
-      cameraRunning = false;
-      $("startScan").disabled = false;
-      $("stopScan").disabled = true;
-
-      if (cameraScanner) {
-        try { await cameraScanner.clear(); } catch (_) {}
-        cameraScanner = null;
-      }
-
-      if (typeof Html5Qrcode === "undefined") {
-        throw new Error("The primary QR scanner library did not load.");
-      }
-
-      setStatus("scanStatus", "Scanning uploaded image...");
-      cameraScanner = new Html5Qrcode("reader", { verbose: false });
-      let decoded = "";
-
-      try {
-        decoded = await cameraScanner.scanFile(file, false);
-      } catch (_) {
-        // Fall through to the image-processing fallback.
-      } finally {
-        if (cameraScanner) {
-          try { await cameraScanner.clear(); } catch (_) {}
-          cameraScanner = null;
-        }
-      }
-
-      if (decoded) {
-        setScanResult(decoded);
-        setStatus("scanStatus", "Image decoded successfully.", "good");
-        return;
-      }
-
-      // Fallback: ZXing with original color pixels and several normalized variants.
-      if (!window.ZXing || !ZXing.BrowserMultiFormatReader) {
-        throw new Error("The fallback QR decoder did not load.");
-      }
-      setStatus("scanStatus", "Trying enhanced image decoding...");
       const image = new Image();
-      image.decoding = "sync";
-      imageUrl = URL.createObjectURL(file);
-      await new Promise((resolve, reject) => {
-        image.onload = resolve;
-        image.onerror = () => reject(new Error("The selected image could not be opened."));
-        image.src = imageUrl;
-      });
-
-      const hints = new Map();
-      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
-      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-      fallbackReader = new ZXing.BrowserMultiFormatReader(hints);
-
-      function makeCanvas(mode, scale, rotation, padding) {
-        const iw = image.naturalWidth, ih = image.naturalHeight;
-        const rotated = rotation % 180 !== 0;
-        const rw = rotated ? ih : iw, rh = rotated ? iw : ih;
-        const w = Math.max(1, Math.round(rw * scale + padding * 2));
-        const h = Math.max(1, Math.round(rh * scale + padding * 2));
-        const canvas = document.createElement("canvas");
-        canvas.width = w; canvas.height = h;
-        const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
-        ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h);
-        ctx.save();
-        ctx.translate(w / 2, h / 2);
-        ctx.rotate(rotation * Math.PI / 180);
-        ctx.drawImage(image, -iw * scale / 2, -ih * scale / 2, iw * scale, ih * scale);
-        ctx.restore();
-
-        if (mode !== "color") {
-          const frame = ctx.getImageData(0, 0, w, h), px = frame.data;
-          const lum = new Uint8Array(w * h);
-          let min = 255, max = 0;
-          for (let i = 0, j = 0; i < px.length; i += 4, j++) {
-            const y = Math.round(.2126 * px[i] + .7152 * px[i+1] + .0722 * px[i+2]);
-            lum[j] = y; if (y < min) min = y; if (y > max) max = y;
-          }
-          let threshold = 128;
-          if (mode === "otsu" || mode === "invert-otsu") {
-            const hist = new Uint32Array(256);
-            for (const y of lum) hist[y]++;
-            let sum = 0;
-            for (let t = 0; t < 256; t++) sum += t * hist[t];
-            let sumB = 0, wB = 0, best = -1;
-            for (let t = 0; t < 256; t++) {
-              wB += hist[t]; if (!wB) continue;
-              const wF = lum.length - wB; if (!wF) break;
-              sumB += t * hist[t];
-              const score = wB * wF * Math.pow(sumB/wB - (sum-sumB)/wF, 2);
-              if (score > best) { best = score; threshold = t; }
-            }
-          }
-          const range = Math.max(1, max - min);
-          for (let i = 0, j = 0; i < px.length; i += 4, j++) {
-            let v = mode === "contrast"
-              ? Math.max(0, Math.min(255, Math.round((lum[j]-min)*255/range)))
-              : (lum[j] < threshold ? 0 : 255);
-            if (mode === "invert-otsu") v = 255-v;
-            px[i] = px[i+1] = px[i+2] = v; px[i+3] = 255;
-          }
-          ctx.putImageData(frame, 0, 0);
-        }
-        return canvas;
+      image.src = url;
+      await image.decode();
+      let text = "";
+      for (const side of [1600, 1000, 600]) {
+        text = await decodePixels(grab(image, image.naturalWidth, image.naturalHeight, side), true);
+        if (text) break;
       }
-
-      let lastError = null;
-      const attempts = [
-        ["color",1,0,0], ["color",2,0,16], ["color",.75,0,12],
-        ["contrast",1,0,16], ["otsu",1,0,16], ["invert-otsu",1,0,16],
-        ["color",1,90,16], ["color",1,180,16], ["color",1,270,16]
-      ];
-      for (const [mode, scale, rotation, padding] of attempts) {
-        try {
-          const result = fallbackReader.decodeFromCanvas(makeCanvas(mode,scale,rotation,padding));
-          decoded = result && typeof result.getText === "function" ? result.getText() : "";
-          if (decoded) break;
-        } catch (e) { lastError = e; }
-      }
-
-      if (!decoded) {
-        throw new Error(lastError && lastError.message
-          ? lastError.message
-          : "No QR was detected by either decoding path.");
-      }
-
-      setScanResult(decoded);
-      setStatus("scanStatus", "Image decoded successfully using enhanced fallback.", "good");
+      if (!text) throw new Error("No QR code was detected.");
+      setScanResult(text);
     } catch (e) {
-      setScanResult("");
-      setStatus("scanStatus", "Could not decode this image: " +
-        (e && e.message ? e.message : "Unknown decoding error."), "bad");
+      setStatus("scanStatus","Could not decode this image: " + (e?.message || "unknown error"),"bad");
     } finally {
-      if (cameraScanner) {
-        try { await cameraScanner.clear(); } catch (_) {}
-        cameraScanner = null;
-      }
-      if (fallbackReader && typeof fallbackReader.reset === "function") {
-        try { fallbackReader.reset(); } catch (_) {}
-      }
-      cameraRunning = false;
-      $("startScan").disabled = false;
-      $("stopScan").disabled = true;
-      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      URL.revokeObjectURL(url);
       ev.target.value = "";
     }
   };
