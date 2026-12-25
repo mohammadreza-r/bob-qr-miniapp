@@ -244,67 +244,164 @@
   };
 
   $("imageFile").onchange = async ev => {
-  const file = ev.target.files && ev.target.files[0];
-  if (!file) return;
-  if (!window.ZXing || !ZXing.BrowserMultiFormatReader) {
-    setStatus("scanStatus", "Image decoder did not load. Check network/CDN access.", "bad");
-    ev.target.value = "";
-    return;
-  }
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
 
-  let imageUrl = null;
-  try {
-    setStatus("scanStatus", "Reading image and searching for a QR code...");
-    const image = new Image();
-    imageUrl = URL.createObjectURL(file);
-    await new Promise((resolve, reject) => {
-      image.onload = resolve;
-      image.onerror = () => reject(new Error("The selected image could not be opened."));
-      image.src = imageUrl;
-    });
+    let imageUrl = null;
+    let fallbackReader = null;
 
-    // Build a clean, opaque canvas at a few scales and try each.
-    const scales = [1, 0.5, 2];
-    const hints = new Map();
-    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
-    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-    // Do NOT set CHARACTER_SET on decode — let ZXing detect it.
-    fileScanner = new ZXing.BrowserMultiFormatReader(hints);
-
-    let decoded = "";
-    let lastErr = null;
-    for (const scale of scales) {
-      const w = Math.max(1, Math.round(image.naturalWidth * scale));
-      const h = Math.max(1, Math.round(image.naturalHeight * scale));
-      const canvas = document.createElement("canvas");
-      canvas.width = w; canvas.height = h;
-      const ctx = canvas.getContext("2d", { alpha: false });
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(image, 0, 0, w, h);
-      try {
-        const result = await fileScanner.decodeFromCanvas(canvas);
-        decoded = result && typeof result.getText === "function" ? result.getText() : String(result || "");
-        if (decoded) break;
-      } catch (e) {
-        lastErr = e;
+    try {
+      // html5-qrcode documents camera scanning and scanFile as mutually exclusive.
+      // Stop and dispose of the camera instance before using its file-scan mode.
+      if (cameraScanner && cameraRunning) {
+        try { await cameraScanner.stop(); } catch (_) {}
       }
-    }
+      cameraRunning = false;
+      $("startScan").disabled = false;
+      $("stopScan").disabled = true;
 
-    if (!decoded) throw lastErr || new Error("The image contains no readable QR payload.");
-    setScanResult(decoded);
-    setStatus("scanStatus", "Image decoded with the dedicated ZXing image decoder.", "good");
-  } catch (e) {
-    setScanResult("");
-    const detail = e && e.message ? e.message : "No QR code was detected.";
-    setStatus("scanStatus", "Image scan failed: " + detail + " Try a sharp, high-contrast QR with a clear four-module margin and a smaller logo.", "bad");
-  } finally {
-    if (fileScanner && typeof fileScanner.reset === "function") fileScanner.reset();
-    fileScanner = null;
-    if (imageUrl) URL.revokeObjectURL(imageUrl);
-    ev.target.value = "";
-  }
-};
+      if (cameraScanner) {
+        try { await cameraScanner.clear(); } catch (_) {}
+        cameraScanner = null;
+      }
+
+      if (typeof Html5Qrcode === "undefined") {
+        throw new Error("The primary QR scanner library did not load.");
+      }
+
+      setStatus("scanStatus", "Scanning uploaded image...");
+      cameraScanner = new Html5Qrcode("reader", { verbose: false });
+      let decoded = "";
+
+      try {
+        decoded = await cameraScanner.scanFile(file, false);
+      } catch (_) {
+        // Fall through to the image-processing fallback.
+      } finally {
+        if (cameraScanner) {
+          try { await cameraScanner.clear(); } catch (_) {}
+          cameraScanner = null;
+        }
+      }
+
+      if (decoded) {
+        setScanResult(decoded);
+        setStatus("scanStatus", "Image decoded successfully.", "good");
+        return;
+      }
+
+      // Fallback: ZXing with original color pixels and several normalized variants.
+      if (!window.ZXing || !ZXing.BrowserMultiFormatReader) {
+        throw new Error("The fallback QR decoder did not load.");
+      }
+      setStatus("scanStatus", "Trying enhanced image decoding...");
+      const image = new Image();
+      image.decoding = "sync";
+      imageUrl = URL.createObjectURL(file);
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error("The selected image could not be opened."));
+        image.src = imageUrl;
+      });
+
+      const hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.QR_CODE]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      fallbackReader = new ZXing.BrowserMultiFormatReader(hints);
+
+      function makeCanvas(mode, scale, rotation, padding) {
+        const iw = image.naturalWidth, ih = image.naturalHeight;
+        const rotated = rotation % 180 !== 0;
+        const rw = rotated ? ih : iw, rh = rotated ? iw : ih;
+        const w = Math.max(1, Math.round(rw * scale + padding * 2));
+        const h = Math.max(1, Math.round(rh * scale + padding * 2));
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+        ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h);
+        ctx.save();
+        ctx.translate(w / 2, h / 2);
+        ctx.rotate(rotation * Math.PI / 180);
+        ctx.drawImage(image, -iw * scale / 2, -ih * scale / 2, iw * scale, ih * scale);
+        ctx.restore();
+
+        if (mode !== "color") {
+          const frame = ctx.getImageData(0, 0, w, h), px = frame.data;
+          const lum = new Uint8Array(w * h);
+          let min = 255, max = 0;
+          for (let i = 0, j = 0; i < px.length; i += 4, j++) {
+            const y = Math.round(.2126 * px[i] + .7152 * px[i+1] + .0722 * px[i+2]);
+            lum[j] = y; if (y < min) min = y; if (y > max) max = y;
+          }
+          let threshold = 128;
+          if (mode === "otsu" || mode === "invert-otsu") {
+            const hist = new Uint32Array(256);
+            for (const y of lum) hist[y]++;
+            let sum = 0;
+            for (let t = 0; t < 256; t++) sum += t * hist[t];
+            let sumB = 0, wB = 0, best = -1;
+            for (let t = 0; t < 256; t++) {
+              wB += hist[t]; if (!wB) continue;
+              const wF = lum.length - wB; if (!wF) break;
+              sumB += t * hist[t];
+              const score = wB * wF * Math.pow(sumB/wB - (sum-sumB)/wF, 2);
+              if (score > best) { best = score; threshold = t; }
+            }
+          }
+          const range = Math.max(1, max - min);
+          for (let i = 0, j = 0; i < px.length; i += 4, j++) {
+            let v = mode === "contrast"
+              ? Math.max(0, Math.min(255, Math.round((lum[j]-min)*255/range)))
+              : (lum[j] < threshold ? 0 : 255);
+            if (mode === "invert-otsu") v = 255-v;
+            px[i] = px[i+1] = px[i+2] = v; px[i+3] = 255;
+          }
+          ctx.putImageData(frame, 0, 0);
+        }
+        return canvas;
+      }
+
+      let lastError = null;
+      const attempts = [
+        ["color",1,0,0], ["color",2,0,16], ["color",.75,0,12],
+        ["contrast",1,0,16], ["otsu",1,0,16], ["invert-otsu",1,0,16],
+        ["color",1,90,16], ["color",1,180,16], ["color",1,270,16]
+      ];
+      for (const [mode, scale, rotation, padding] of attempts) {
+        try {
+          const result = fallbackReader.decodeFromCanvas(makeCanvas(mode,scale,rotation,padding));
+          decoded = result && typeof result.getText === "function" ? result.getText() : "";
+          if (decoded) break;
+        } catch (e) { lastError = e; }
+      }
+
+      if (!decoded) {
+        throw new Error(lastError && lastError.message
+          ? lastError.message
+          : "No QR was detected by either decoding path.");
+      }
+
+      setScanResult(decoded);
+      setStatus("scanStatus", "Image decoded successfully using enhanced fallback.", "good");
+    } catch (e) {
+      setScanResult("");
+      setStatus("scanStatus", "Could not decode this image: " +
+        (e && e.message ? e.message : "Unknown decoding error."), "bad");
+    } finally {
+      if (cameraScanner) {
+        try { await cameraScanner.clear(); } catch (_) {}
+        cameraScanner = null;
+      }
+      if (fallbackReader && typeof fallbackReader.reset === "function") {
+        try { fallbackReader.reset(); } catch (_) {}
+      }
+      cameraRunning = false;
+      $("startScan").disabled = false;
+      $("stopScan").disabled = true;
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      ev.target.value = "";
+    }
+  };
 })();
 </script>
 </body>
