@@ -35,3 +35,6 @@ Open it from the menu button or the **Open QR app** button under the welcome mes
 ## Limits
 - QR codes hold at most about 3 KB; photos and documents are shared as links.
 - Required channels apply to the bot, not to the Mini App itself.
+
+## License
+Free and open source under Apache 2.0. Created by Mamad_RC(mohammadreza-r). See LICENSE and NOTICE.
