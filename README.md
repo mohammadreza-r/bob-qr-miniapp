@@ -16,6 +16,15 @@ A Telegram bot and Mini App for making and reading QR codes.
 | `worker.js` | Cloudflare Workers (relay to Telegram) |
 | `tbc_any.py` | TBC, as the `*` command (the bot) |
 
+
+## Screenshots
+<p>
+  <img src="screenshots/generate.png" width="220" alt="Generate tab">
+  <img src="screenshots/styled-qr.png" width="220" alt="Styled QR code">
+  <img src="screenshots/scan.png" width="220" alt="Scan result">
+  <img src="screenshots/bot-chat.png" width="220" alt="Bot chat">
+</p>
+
 ## Setup
 1. **Worker:** in Cloudflare, create a Worker, paste `worker.js` and deploy. Under Settings → Variables and Secrets, add a **Secret** named `BOT_TOKEN`. Never commit the token.
 2. **App:** put the Worker address in `API_URL` in `index.html`. In GitHub Settings → Pages, deploy from `main`, `/ (root)`.
