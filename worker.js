@@ -15,8 +15,9 @@ async function verifiedUser(initData, token) {
   const check = [...p].map(([k, v]) => `${k}=${v}`).sort().join("\n");
   const sig = await hmac(await hmac(enc.encode("WebAppData"), token), check);
   const hex = [...sig].map(b => b.toString(16).padStart(2, "0")).join("");
-  if (hex !== hash || Date.now() / 1000 - Number(p.get("auth_date")) > 86400) return null;
-  return JSON.parse(p.get("user") || "null");
+  if (hex !== hash) return { error: "BOT_TOKEN does not match the bot that opened the app" };
+  if (Date.now() / 1000 - Number(p.get("auth_date")) > 86400) return { error: "Session expired. Close the app and open it again" };
+  return { user: JSON.parse(p.get("user") || "null") };
 }
 
 export default {
@@ -25,8 +26,10 @@ export default {
     if (request.method !== "POST") return reply("", request.method === "OPTIONS" ? 200 : 405);
     if (Number(request.headers.get("content-length")) > 6_000_000) return reply("Picture is too large", 413);
     const form = await request.formData();
-    const user = await verifiedUser(String(form.get("initData") || ""), env.BOT_TOKEN);
-    if (!user) return reply("Please reopen the app from the bot", 401);
+    const token = (env.BOT_TOKEN || "").trim();
+    if (!token) return reply("The Worker has no BOT_TOKEN secret", 500);
+    const { user, error } = await verifiedUser(String(form.get("initData") || ""), token);
+    if (!user) return reply(error || "No Telegram user in the sign-in data", 401);
 
     const out = new FormData(), photo = form.get("photo");
     out.append("chat_id", String(user.id));
@@ -39,7 +42,7 @@ export default {
     } else {
       out.append("text", ("Scanned result:\n" + (form.get("text") || "")).slice(0, 4096));
     }
-    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: "POST", body: out });
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", body: out });
     return res.ok ? reply("ok") : reply("Telegram refused the message. Send /start to the bot first.", 502);
   }
 };
